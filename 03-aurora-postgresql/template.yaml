@@ -1,0 +1,195 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Quick demo - Mission DB007, version 03: AURORA PostgreSQL cluster (one writer, one reader; the
+  storage is shared and replicated 6 times over 3 AZs), plus the DB007 agent workstation (EC2,
+  Session Manager only). Needs the shared network stack 00-vpc-features-bootstrap (imported).
+  Deploy it with scripts/deploy.sh or deploy.ps1: they deploy 00 first and inject the agent
+  code.
+
+Parameters:
+  NetworkStackName:
+    Type: String
+    Default: quick-demo-rds-00-vpc
+    Description: The stack of 00-vpc-features-bootstrap (shared VPC and subnets, imported here)
+  DBInstanceClass:
+    Type: String
+    Default: db.t4g.medium
+    AllowedValues: [db.t4g.medium, db.t3.medium, db.r6g.large, db.r7g.large]
+    Description: Smallest Aurora PostgreSQL class by default
+  EngineVersion:
+    Type: String
+    Default: ''
+    Description: Empty = the default Aurora PostgreSQL version (recommended). Or a version, e.g. 16.6
+  AgentAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Conditions:
+  HasEngineVersion: !Not [!Equals [!Ref EngineVersion, '']]
+
+Resources:
+  # --- Network: imported from the shared stack 00 (one VPC for all versions) -----------
+  # Private subnets A, B and C: the Aurora storage spans 3 AZs, instances can move between them.
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: DB007 version 03 - 3 private subnets in 3 AZs
+      SubnetIds:
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnetAId'
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnetBId'
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnetCId'
+
+  # --- Security groups, per version: database 03 accepts PostgreSQL from agent 03 only.
+  #     The VPC is shared: without this, any agent could reach any database. ---------------
+  AgentSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: DB007 agent 03 - no inbound rule (Session Manager)
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VpcId'
+      Tags: [{ Key: Name, Value: db007-03-agent }]
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: DB007 database 03 - PostgreSQL from agent 03 only
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VpcId'
+      Tags: [{ Key: Name, Value: db007-03-database }]
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref AgentSecurityGroup
+
+  # --- The database: the cluster holds the storage, the instances are the compute ---------
+  Database:
+    Type: AWS::RDS::DBCluster
+    DeletionPolicy: Delete          # the default for a DB cluster would be a final snapshot
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBClusterIdentifier: quick-demo-db007-aurora
+      Engine: aurora-postgresql
+      EngineVersion: !If [HasEngineVersion, !Ref EngineVersion, !Ref AWS::NoValue]
+      DatabaseName: datacorp
+      MasterUsername: db007
+      ManageMasterUserPassword: true   # password generated and kept by RDS in Secrets Manager
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VpcSecurityGroupIds: [!Ref DatabaseSecurityGroup]
+      StorageEncrypted: true
+      BackupRetentionPeriod: 1
+      DeletionProtection: false
+      Tags: [{ Key: Mission, Value: DB007 }]
+  # Two instances in two AZs: the first one available becomes the writer, the other a reader
+  # (the failover target). The cluster storage spans 3 AZs whatever the number of instances.
+  InstanceA:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: quick-demo-db007-aurora-a
+      DBClusterIdentifier: !Ref Database
+      Engine: aurora-postgresql
+      DBInstanceClass: !Ref DBInstanceClass
+      AvailabilityZone: !Select [0, !GetAZs '']
+      PubliclyAccessible: false
+  InstanceB:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: quick-demo-db007-aurora-b
+      DBClusterIdentifier: !Ref Database
+      Engine: aurora-postgresql
+      DBInstanceClass: !Ref DBInstanceClass
+      AvailabilityZone: !Select [1, !GetAZs '']
+      PubliclyAccessible: false
+
+  # --- The agent workstation ---------------------------------------------------------------
+  AgentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: Db007Agent
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadTheTopologyAndTheEvents
+                Effect: Allow
+                Action: [rds:DescribeDBInstances, rds:DescribeDBClusters, rds:DescribeEvents]
+                Resource: '*'
+              - Sid: TriggerTheFailover
+                Effect: Allow
+                Action: rds:FailoverDBCluster
+                Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:${Database}'
+              - Sid: ReadTheManagedPassword
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !GetAtt Database.MasterUserSecret.SecretArn
+  AgentInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref AgentRole]
+  AgentInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: [InstanceA, InstanceB]   # the stack is complete when both database instances are up
+    Properties:
+      ImageId: !Ref AgentAmiId
+      InstanceType: t3.small        # 2 GiB: with 1 GiB (t3.micro), dnf gets OOM-killed at boot
+      SubnetId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-PublicSubnetId'
+      SecurityGroupIds: [!Ref AgentSecurityGroup]
+      IamInstanceProfile: !Ref AgentInstanceProfile
+      MetadataOptions: { HttpTokens: required }
+      Tags: [{ Key: Name, Value: db007-agent-03 }]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            # DB007 agent workstation: installs the "db007" command. Log: /var/log/cloud-init-output.log
+            set -euxo pipefail
+            dnf install -y python3.11 python3.11-pip bind-utils
+            mkdir -p /opt/db007
+            echo '__DB007_AGENT_B64GZ__' | base64 -d | gunzip > /opt/db007/db007_agent.py
+            python3.11 -m venv /opt/db007/venv
+            /opt/db007/venv/bin/pip install --quiet 'psycopg[binary]>=3.1,<4' 'boto3>=1.34'
+            cat > /opt/db007/agent.env <<'EOF'
+            DB007_MODE=aurora
+            DB007_REGION=${AWS::Region}
+            DB007_RESOURCE_ID=${Database}
+            DB007_ENDPOINT=${Database.Endpoint.Address}
+            DB007_PORT=5432
+            DB007_DBNAME=datacorp
+            DB007_SECRET_ARN=${Database.MasterUserSecret.SecretArn}
+            DB007_SUBNET_AZS=${SubnetAzs}
+            EOF
+            cat > /usr/local/bin/db007 <<'EOF'
+            #!/bin/bash
+            set -a
+            . /opt/db007/agent.env
+            set +a
+            exec /opt/db007/venv/bin/python /opt/db007/db007_agent.py "$@"
+            EOF
+            chmod 755 /usr/local/bin/db007
+            echo "DB007 agent ready"
+          - SubnetAzs:
+              Fn::ImportValue: !Sub '${NetworkStackName}-SubnetAzMap'
+
+Outputs:
+  SessionManagerUrl:
+    Description: Opens a shell on the agent workstation (then type "db007 status")
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/systems-manager/session-manager/${AgentInstance}?region=${AWS::Region}'
+  DatabaseConsoleUrl:
+    Description: The Aurora cluster in the RDS console (Actions > Failover, Logs & events)
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/rds/home?region=${AWS::Region}#database:id=${Database};is-cluster=true'
+  WriterEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+  ReaderEndpoint:
+    Value: !GetAtt Database.ReadEndpoint.Address

@@ -1,0 +1,103 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Quick demo - Mission DB007, version 00: the network SHARED by versions 01, 02 and 03 (one VPC
+  instead of three, to stay under the VPC quota of the Region). Exports its IDs, imported by the
+  version stacks. Deployed automatically by scripts/deploy.sh or deploy.ps1, before the versions.
+  Delete it last: CloudFormation refuses while a version stack still imports its exports.
+
+Resources:
+  # --- 1 public subnet (the agents), 3 private subnets in 3 AZs (the databases) -------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: db007-vpc }]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: db007-igw }]
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true     # the agents download their Python packages (no NAT gateway)
+      Tags: [{ Key: Name, Value: db007-public-agents }]
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: db007-public }]
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicSubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+  # Private: no route to the Internet. Version 01 uses A and B (2 AZs), 02 and 03 use A, B and C.
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{ Key: Name, Value: db007-private-a }]
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.12.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{ Key: Name, Value: db007-private-b }]
+  PrivateSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.13.0/24
+      AvailabilityZone: !Select [2, !GetAZs '']
+      Tags: [{ Key: Name, Value: db007-private-c }]
+
+# Export names are prefixed with the stack name: the version stacks import them with
+# Fn::ImportValue '<NetworkStackName>-VpcId' (default NetworkStackName: quick-demo-rds-00-vpc).
+Outputs:
+  VpcId:
+    Value: !Ref Vpc
+    Export: { Name: !Sub '${AWS::StackName}-VpcId' }
+  PublicSubnetId:
+    Description: The agents (public IP, Session Manager, no inbound rule)
+    Value: !Ref PublicSubnet
+    Export: { Name: !Sub '${AWS::StackName}-PublicSubnetId' }
+  PrivateSubnetAId:
+    Value: !Ref PrivateSubnetA
+    Export: { Name: !Sub '${AWS::StackName}-PrivateSubnetAId' }
+  PrivateSubnetBId:
+    Value: !Ref PrivateSubnetB
+    Export: { Name: !Sub '${AWS::StackName}-PrivateSubnetBId' }
+  PrivateSubnetCId:
+    Value: !Ref PrivateSubnetC
+    Export: { Name: !Sub '${AWS::StackName}-PrivateSubnetCId' }
+  SubnetAzMap:
+    Description: CIDR=AZ of the private subnets, so the agent shows the AZ of a database IP live
+    Value: !Sub
+      - '${CidrA}=${AzA},${CidrB}=${AzB},${CidrC}=${AzC}'
+      - CidrA: !GetAtt PrivateSubnetA.CidrBlock
+        AzA: !GetAtt PrivateSubnetA.AvailabilityZone
+        CidrB: !GetAtt PrivateSubnetB.CidrBlock
+        AzB: !GetAtt PrivateSubnetB.AvailabilityZone
+        CidrC: !GetAtt PrivateSubnetC.CidrBlock
+        AzC: !GetAtt PrivateSubnetC.AvailabilityZone
+    Export: { Name: !Sub '${AWS::StackName}-SubnetAzMap' }
