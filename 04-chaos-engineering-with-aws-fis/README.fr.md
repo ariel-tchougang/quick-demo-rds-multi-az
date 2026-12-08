@@ -69,7 +69,9 @@ db007 run
 ### 3. Sabotage contrôlé, par l'expérience (30 s)
 Console FIS > le modèle > **Start experiment** > confirmez. Ou bien la commande `Start01` des sorties, dans CloudShell.
 
-L'expérience passe par `Initiating`, `Running`, puis `Completed`.
+L'expérience passe par `Initiating`, `Running`, puis `Completed`, en quelques secondes.
+
+> **`Completed` veut dire « demande acceptée », pas « bascule faite ».** Les actions RDS de FIS (`reboot-db-instances`, `failover-db-cluster`) font un appel d'API et se terminent : RDS exécute la bascule ensuite, à son rythme. La ligne `DOWN` suit en général en quelques secondes, parfois bien plus tard (voir la version 02 plus bas). Seul le runbook de `02-ssm` attend que le cluster soit de nouveau `available`.
 
 ### 4. Turbulences et reprise
 Même spectacle qu'avec le clic manuel : `DOWN`, la ligne `DNS`, puis `BACK ... writes resumed after XX s`.
@@ -89,6 +91,7 @@ Même spectacle qu'avec le clic manuel : `DOWN`, la ligne `DNS`, puis `BACK ... 
 
 1. Dans l'agent de la 02 : `db007 run`. Lancez **`DB007-02-native-failover`**.
 2. `Completed`, et une ligne `BACK` dans l'agent : l'action native fonctionne sur un Multi-AZ DB cluster, même si la documentation ne cite qu'Aurora.
+   - **Une bascule à la fois.** Après une bascule, RDS reconstruit l'ancien writer en reader pendant environ **10 à 15 minutes** (`db007 events` : *Recovery of the DB instance has started*, puis *... is complete*). Une bascule demandée pendant ce temps est acceptée (l'expérience indique `Completed`), puis **différée** jusqu'à ce que le cluster soit de nouveau sain. Vu en répétition : expérience à 12:35, bascule à 12:42, juste après *Recovery of the DB instance is complete*. Attendez cet événement avant l'expérience suivante.
 3. Lancez ensuite **`DB007-02-ssm-failover`** (la bascule repart dans l'autre sens). Le chemin est plus long : FIS > Systems Manager Automation > API RDS. Montrez **Systems Manager > Automation** > l'exécution : trois étapes, `Failover`, `LetItStart` (15 s), `WaitUntilAvailable`. L'action FIS reste `Running` jusqu'à ce que le cluster soit de nouveau `available` : dans la **Timeline**, la barre montre la durée de toute la bascule, pas seulement l'appel d'API.
 
 > 💬 *FIS n'a pas une action pour tout. Un runbook l'étend à n'importe quelle API AWS : si vous savez le scripter, vous savez l'injecter.*
@@ -133,6 +136,7 @@ C'est là que se place le garde-fou classique : *« arrête si le taux d'erreur 
 | Symptôme | Cause / solution |
 |---|---|
 | L'expérience échoue tout de suite : *target resolution* / aucune cible trouvée | La version ciblée n'est pas déployée (ou est en cours de suppression). La course a besoin des trois |
+| L'expérience est `Completed` mais l'agent reste `UP` pendant des minutes | Normal sur la 02 juste après une autre bascule : RDS la diffère jusqu'à ce que l'ancien writer ait récupéré (`db007 events`). Pour vérifier que la demande est partie : CloudTrail > `FailoverDBCluster`, appelant = le rôle d'expérience |
 | `02-native` échoue | L'action n'est documentée que pour Aurora, et a fonctionné sur la 02 en décembre 2026. Si AWS change cela : utilisez `02-ssm`, et `Race02Method=ssm` |
 | `02-ssm` échoue : *AccessDenied* sur `iam:PassRole` ou `ssm:StartAutomationExecution` | Le rôle d'expérience de la stack a été modifié : redéployez la stack |
 | `02-ssm` échoue dans le runbook (console Automation) | Ouvrez l'étape en échec : en général, le cluster n'était pas `available` au lancement (bascule déjà en cours) |

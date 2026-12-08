@@ -30,7 +30,7 @@ Chaque version est **indépendante** : sa pile, sa base, son agent, ses security
 
 | Fichier | Rôle |
 |---|---|
-| [agent/db007_agent.py](agent/db007_agent.py) | L'agent DB007, commun à toutes les versions : `db007 status`, `run`, `failover`, `events`, `lag` |
+| [agent/db007_agent.py](agent/db007_agent.py) | L'agent DB007, commun à toutes les versions : `db007 status`, `run` (`--load` pour une charge d'écriture en arrière-plan), `failover`, `events`, `lag` |
 | [00-vpc-features-bootstrap/](00-vpc-features-bootstrap/) | Le réseau partagé (VPC, subnets), exporté vers les versions |
 | [01-standby-multi-az/](01-standby-multi-az/) | Template + README (EN/FR) de la version 01 |
 | [02-multi-az-db-cluster/](02-multi-az-db-cluster/) | Template + README (EN/FR) de la version 02 |
@@ -64,15 +64,21 @@ Le script crée d'abord le réseau partagé (pile `quick-demo-rds-00-vpc`, envir
 
 Le final qui rend les différences visibles. Avec `--version all` : une course à trois. Avec `--version both` : 01 contre 02.
 
-1. Un onglet Session Manager par agent, côte à côte (01, 02, 03). Dans chacun : `db007 run`.
-2. Un onglet console RDS par base, boîte de dialogue ouverte : *Reboot with failover* pour 01, *Failover* pour 02 et 03. Ou un shell de plus par agent avec `db007 failover` prêt à taper.
+1. Un onglet Session Manager par agent, côte à côte (01, 02, 03). Dans chacun : `db007 run --load`, puis laissez tourner **2 minutes** (voir plus bas).
+2. Un onglet console RDS par base, boîte de dialogue ouverte : *Reboot with failover* pour 01, *Failover* pour 02 et 03. Ou un shell de plus par agent avec `db007 failover` prêt à taper. Ou bien, en un clic, l'expérience de course de la [version 04 (AWS FIS)](04-chaos-engineering-with-aws-fis/README.fr.md#la-course-3-min).
 3. Confirmer tout **en même temps**.
-4. Observer l'arrivée des lignes `BACK`. Attendez-vous à voir 02 et 03 **au coude-à-coude** (typiquement une trentaine de secondes tous les deux), et 01 **loin derrière** (typiquement 60 à 120 secondes).
+4. Observer l'arrivée des lignes `BACK`.
 5. `Ctrl+C` partout : trois rapports de mission, le même RPO (0), trois RTO.
+
+**Au repos ou sous charge ?** Mesuré sur de petites bases **au repos** (eu-west-1, décembre 2026) : 03 revient en environ **2,5 s**, 01 et 02 tous les deux en environ **17 à 21 s**. Sans rien à récupérer, il reste pour 01 et 02 la même partie fixe : la détection de la panne, puis la mise à jour du DNS. Les chiffres d'AWS (01 : 60 à 120 s, 02 : moins de 35 s) supposent une **vraie charge** : plus il y a de données non écrites et de WAL, plus 01 met de temps à récupérer avant d'ouvrir. C'est le rôle de `--load` : 2 workers en arrière-plan écrivent sans arrêt des transactions d'environ 2 Mo (table `db007_ballast`, plafonnée à ~100 Mo), sur leurs propres connexions, et les lignes `UP` affichent leur débit. Laissez tourner 2 minutes pour que les pages modifiées et le WAL s'accumulent avant la bascule. **L'effet sous charge reste à mesurer en répétition** : notez vos chiffres au repos et sous charge, côte à côte.
+
+> Charge et précision : si des lignes `DOWN ... no answer after 3s` apparaissent **avant** la bascule, la base est saturée : utilisez `--load 1`. Sur Aurora (03), les écritures massives sont facturées en I/O : quelques minutes coûtent quelques centimes, pas plus.
+
+> **Version 02, une bascule à la fois :** après une bascule, l'ancien writer est reconstruit en reader (événement *Recovery of the DB instance has started*, puis *... is complete*) : environ **10 à 15 minutes**. Une nouvelle bascule demandée pendant ce temps est **acceptée, puis différée** jusqu'à ce que le cluster soit de nouveau sain (vu en répétition : demandée à 12:35, faite à 12:42). Avant un nouvel essai, `db007 events` doit afficher *Recovery of the DB instance is complete*.
 
 > 💬 *Même promesse sur les données (RPO 0), trois architectures. 01 : la standby doit démarrer en tant que primaire. 02 : les standbys sont des instances PostgreSQL déjà démarrées qui rejouent les changements. 03 : il n'y a même rien à rejouer, le nouveau writer se branche sur le même stockage partagé.*
 
-> 💬 *Pourquoi 02 et 03 ne sont-ils pas plus éloignés ? Parce que ce qui reste dans les deux cas, c'est surtout la mise à jour DNS de l'endpoint et la reconnexion du client. La vraie avance d'Aurora apparaît quand le client cesse d'attendre le DNS : RDS Proxy ou les pilotes AWS Advanced Wrapper ([idées connexes](RELATED-DEMO-IDEAS.fr.md#2-aurora-encore-plus-rapide-avec-rds-proxy-ou-les-pilotes-aws-advanced-wrapper)).*
+> 💬 *Pourquoi 01 et 02 se ressemblent-ils sur une base au repos ? Parce que ce qui reste dans les deux cas, c'est surtout la détection de la panne et la mise à jour DNS de l'endpoint. Sous charge, 01 a davantage à récupérer. Et Aurora va encore plus vite quand le client cesse d'attendre le DNS : RDS Proxy ou les pilotes AWS Advanced Wrapper ([idées connexes](RELATED-DEMO-IDEAS.fr.md#2-aurora-encore-plus-rapide-avec-rds-proxy-ou-les-pilotes-aws-advanced-wrapper)).*
 
 Notez les RTO au tableau : ce sont **vos** chiffres, mesurés devant la salle. Si un essai vous surprend, c'est aussi un moment pédagogique : un temps de bascule est une distribution, pas une constante.
 

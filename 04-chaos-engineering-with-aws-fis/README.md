@@ -66,7 +66,9 @@ db007 run
 ### 3. Controlled sabotage, by the experiment (30 s)
 FIS console > the template > **Start experiment** > confirm. Or the `Start01` command of the outputs in CloudShell.
 
-The experiment goes through `Initiating`, `Running`, then `Completed`.
+The experiment goes through `Initiating`, `Running`, then `Completed`, within seconds.
+
+> **`Completed` means "request accepted", not "failover done".** The RDS actions of FIS (`reboot-db-instances`, `failover-db-cluster`) make one API call and finish: RDS carries out the failover afterwards, on its own schedule. The `DOWN` line usually follows within seconds, sometimes much later (see version 02 below). Only the runbook of `02-ssm` waits for the cluster to be `available` again.
 
 ### 4. Turbulence and recovery
 Same show as with the manual click: `DOWN`, the `DNS` line, then `BACK ... writes resumed after XX s`.
@@ -86,6 +88,7 @@ Same show as with the manual click: `DOWN`, the `DNS` line, then `BACK ... write
 
 1. In the 02 agent: `db007 run`. Start **`DB007-02-native-failover`**.
 2. `Completed`, and a `BACK` line in the agent: the native action works on a Multi-AZ DB cluster, even though the documentation only mentions Aurora.
+   - **One failover at a time.** After a failover, RDS rebuilds the former writer as a reader for about **10 to 15 minutes** (`db007 events`: *Recovery of the DB instance has started*, then *... is complete*). A failover requested in that window is accepted (the experiment says `Completed`), then **deferred** until the cluster is healthy again. Seen in rehearsal: experiment at 12:35, failover at 12:42, right after *Recovery of the DB instance is complete*. Wait for that event before the next experiment.
 3. Then start **`DB007-02-ssm-failover`** (the failover goes back the other way). The path is longer: FIS > Systems Manager Automation > RDS API. Show **Systems Manager > Automation** > the execution: three steps, `Failover`, `LetItStart` (15 s), `WaitUntilAvailable`. The FIS action stays `Running` until the cluster is `available` again: in the **Timeline**, the bar shows the length of the whole failover, not only the API call.
 
 > 💬 *FIS doesn't have an action for everything. A runbook extends it to any AWS API: if you can script it, you can inject it.*
@@ -123,6 +126,7 @@ A stop condition is a CloudWatch alarm watched **during** the experiment: if it 
 | Symptom | Cause / fix |
 |---|---|
 | The experiment fails right away: *target resolution* / no target found | The targeted version isn't deployed (or is being deleted). The race needs all three |
+| The experiment is `Completed` but the agent stays `UP` for minutes | Normal on 02 right after another failover: RDS defers it until the former writer has recovered (`db007 events`). To check the request went out: CloudTrail > `FailoverDBCluster`, caller = the experiment role |
 | `02-native` fails | The action is documented for Aurora only, and worked on 02 in December 2026. If AWS changes that: use `02-ssm`, and `Race02Method=ssm` |
 | `02-ssm` fails: *AccessDenied* on `iam:PassRole` or `ssm:StartAutomationExecution` | The experiment role of the stack was changed: redeploy the stack |
 | `02-ssm` fails in the runbook (Automation console) | Open the failed step: usually the cluster wasn't `available` when the experiment started (failover already in progress) |

@@ -3,6 +3,7 @@
 
   db007 status    where are the primary and the standby(s)?
   db007 run       continuous writes, live failover detection, mission report on Ctrl+C
+                  (--load: heavy background writes, so the failover has work to recover)
   db007 failover  triggers the failover (same as the console button)
   db007 events    RDS events of the last hour: AWS's official timeline
   db007 lag       how long until a committed write is readable on each reader? (02, 03)
@@ -259,6 +260,76 @@ def write_once(mission):
         return None
 
 
+# --- db007 run --load: background write load ---------------------------------------------
+# On a small idle database, the three versions fail over in about the same time: there is
+# nothing to recover. AWS's figures assume a real workload. These workers write heavily, on
+# their own connections, so the failover has dirty pages and WAL to deal with.
+LOAD_BATCH_ROWS = 2000      # one transaction: 2000 rows of 1 KB, about 2 MB of data (and of WAL)
+LOAD_KEEP_ROWS = 100_000    # the ballast table is capped at about 100 MB
+
+
+class Load:
+    def __init__(self, workers):
+        self.workers = workers
+        self.bytes = 0
+        self.errors = 0
+        self.lock = threading.Lock()
+        self.started = time.monotonic()
+        self._last = (self.started, 0)
+
+    def add(self, nbytes):
+        with self.lock:
+            self.bytes += nbytes
+
+    def rate(self):
+        """MB/s since the previous call."""
+        now, nbytes = time.monotonic(), self.bytes
+        (then, before), self._last = self._last, (now, nbytes)
+        return (nbytes - before) / max(now - then, 0.001) / 1e6
+
+
+def load_connect():
+    user, password = credentials()
+    return psycopg.connect(
+        host=ENDPOINT, port=PORT, dbname=DBNAME, user=user, password=password,
+        sslmode="require", connect_timeout=2, application_name="db007-load",
+        keepalives=1, keepalives_idle=1, keepalives_interval=1, keepalives_count=2,
+        tcp_user_timeout=5000, options="-c statement_timeout=30000", autocommit=True,
+    )
+
+
+def load_worker(mission, load, number):
+    batches = 0
+    while not mission.stop.is_set():
+        try:
+            with load_connect() as conn:
+                while not mission.stop.is_set():
+                    conn.execute("INSERT INTO db007_ballast (pad) SELECT repeat(md5(random()::text), 32)"
+                                 " FROM generate_series(1, %s)", (LOAD_BATCH_ROWS,))
+                    load.add(LOAD_BATCH_ROWS * 1024)
+                    batches += 1
+                    if number == 0 and batches % 25 == 0:      # one worker keeps the table small
+                        conn.execute("DELETE FROM db007_ballast"
+                                     " WHERE id < (SELECT max(id) FROM db007_ballast) - %s", (LOAD_KEEP_ROWS,))
+        except Exception:
+            with load.lock:
+                load.errors += 1
+            mission.stop.wait(1)        # the database is failing over: retry quietly
+
+
+def start_load(mission, workers):
+    with connect() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS db007_ballast (id bigserial PRIMARY KEY, pad text NOT NULL)")
+        conn.execute("TRUNCATE db007_ballast")
+    load = Load(workers)
+    for number in range(workers):
+        threading.Thread(target=load_worker, args=(mission, load, number), daemon=True).start()
+    print(f"Load: {workers} workers, transactions of ~{LOAD_BATCH_ROWS * 1024 // 1_000_000} MB"
+          f" in table db007_ballast (capped at ~{LOAD_KEEP_ROWS * 1024 // 1_000_000} MB)."
+          " Let it run 2 minutes before the failover.")
+    return load
+
+
 def watch_dns(mission):
     while not mission.stop.is_set():
         ip = resolve(ENDPOINT)
@@ -281,6 +352,7 @@ def cmd_run(args):
     mission = Mission()
     mission.dns_ip = resolve(ENDPOINT)
     threading.Thread(target=watch_dns, args=(mission,), daemon=True).start()
+    load = start_load(mission, args.load) if args.load else None
     print(f"\nWriting 5 rows per second. Trigger the failover from the console (or: db007 failover).")
     print("Ctrl+C for the mission report.\n")
 
@@ -303,7 +375,8 @@ def cmd_run(args):
                     last_print = now
                 mission.last_ip = ip
                 if now - last_print >= 1:
-                    say(GREEN, "UP", f"{len(mission.acked):>6} writes acknowledged   primary {where(ip)}")
+                    extra = f"   load {load.rate():5.1f} MB/s" if load else ""
+                    say(GREEN, "UP", f"{len(mission.acked):>6} writes acknowledged   primary {where(ip)}{extra}")
                     last_print = now
                 time.sleep(max(0.0, WRITE_INTERVAL_S - (time.monotonic() - started)))
             else:
@@ -318,12 +391,16 @@ def cmd_run(args):
     except KeyboardInterrupt:
         print()
     mission.stop.set()
-    report(mission)
+    report(mission, load)
 
 
-def report(mission):
+def report(mission, load=None):
     print(f"\n{BOLD}==================== DB007 MISSION REPORT ===================={RESET}")
     print(f"Deployment            : {LABEL[MODE]}")
+    if load:
+        elapsed = time.monotonic() - load.started
+        print(f"Background load       : {load.workers} workers, {load.bytes / 1e6:.0f} MB written"
+              f" ({load.bytes / 1e6 / max(elapsed, 0.001):.1f} MB/s on average), {load.errors} reconnections")
     if mission.down_since is not None:
         print(f"{YELLOW}The database is still down: waiting for it to verify the data (up to 2 min)...{RESET}")
     found, error = None, ""
@@ -539,6 +616,8 @@ def main():
     sub.add_parser("status", help="where are the primary and the standby(s)?").set_defaults(func=cmd_status)
     run = sub.add_parser("run", help="continuous writes until Ctrl+C, then the mission report")
     run.add_argument("--duration", type=int, default=0, help="stop after N seconds (default: Ctrl+C)")
+    run.add_argument("--load", type=int, nargs="?", const=2, default=0, metavar="WORKERS",
+                     help="heavy background writes, so the failover has work to recover (default: 2 workers)")
     run.set_defaults(func=cmd_run)
     sub.add_parser("failover", help="trigger the failover").set_defaults(func=cmd_failover)
     sub.add_parser("events", help="RDS events of the last hour").set_defaults(func=cmd_events)

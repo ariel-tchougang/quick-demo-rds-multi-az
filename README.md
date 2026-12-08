@@ -30,7 +30,7 @@ Each version is **independent**: its own stack, its own database, its own agent,
 
 | File | Role |
 |---|---|
-| [agent/db007_agent.py](agent/db007_agent.py) | The DB007 agent, shared by all versions: `db007 status`, `run`, `failover`, `events`, `lag` |
+| [agent/db007_agent.py](agent/db007_agent.py) | The DB007 agent, shared by all versions: `db007 status`, `run` (`--load` for background write load), `failover`, `events`, `lag` |
 | [00-vpc-features-bootstrap/](00-vpc-features-bootstrap/) | The shared network (VPC, subnets), exported to the versions |
 | [01-standby-multi-az/](01-standby-multi-az/) | Template + README (EN/FR) of version 01 |
 | [02-multi-az-db-cluster/](02-multi-az-db-cluster/) | Template + README (EN/FR) of version 02 |
@@ -64,15 +64,21 @@ The script first creates the shared network (stack `quick-demo-rds-00-vpc`, abou
 
 The finale that makes the differences visible. With `--version all`: a three-way race. With `--version both`: 01 against 02.
 
-1. One Session Manager tab per agent, side by side (01, 02, 03). In each: `db007 run`.
-2. One RDS console tab per database, with the dialog open: *Reboot with failover* for 01, *Failover* for 02 and 03. Or one extra shell per agent with `db007 failover` ready to type.
+1. One Session Manager tab per agent, side by side (01, 02, 03). In each: `db007 run --load`, then let it run **2 minutes** (see below).
+2. One RDS console tab per database, with the dialog open: *Reboot with failover* for 01, *Failover* for 02 and 03. Or one extra shell per agent with `db007 failover` ready to type. Or, in one click, the race experiment of [version 04 (AWS FIS)](04-chaos-engineering-with-aws-fis/README.md#the-race-3-min).
 3. Confirm them all **at the same time**.
-4. Watch the `BACK` lines arrive. Expect 02 and 03 **neck and neck** (both typically around 30 seconds), and 01 **well behind** (typically 60 to 120 seconds).
+4. Watch the `BACK` lines arrive.
 5. `Ctrl+C` everywhere: three mission reports, the same RPO (0), three RTOs.
+
+**Idle or loaded?** Measured on small **idle** databases (eu-west-1, December 2026): 03 comes back in about **2.5 s**, 01 and 02 both in about **17 to 21 s**. With nothing to recover, what's left for 01 and 02 is the same fixed part: failure detection, then the DNS update. AWS's figures (01: 60 to 120 s, 02: under 35 s) assume a **real workload**: the more unwritten data and WAL, the longer 01 recovers before it can open. That's what `--load` is for: 2 background workers write ~2 MB transactions non-stop (table `db007_ballast`, capped at ~100 MB), on their own connections, and the `UP` lines show their throughput. Let it run 2 minutes so dirty pages and WAL pile up before the failover. **The effect under load is still to be measured in rehearsal**: write your idle and loaded numbers down side by side.
+
+> Load and accuracy: if `DOWN ... no answer after 3s` lines show up **before** the failover, the database is saturated: use `--load 1`. On Aurora (03), heavy writes are billed as I/O: a few minutes cost cents, not more.
+
+> **Version 02, one failover at a time:** after a failover, the former writer is rebuilt as a reader (event *Recovery of the DB instance has started*, then *... is complete*): about **10 to 15 minutes**. A new failover requested in that window is **accepted, then deferred** until the cluster is healthy again (seen in rehearsal: requested at 12:35, done at 12:42). Before a new run, `db007 events` must show *Recovery of the DB instance is complete*.
 
 > 💬 *Same promise on data (RPO 0), three architectures. 01: the standby must start up as a primary. 02: the standbys are PostgreSQL instances already running and replaying. 03: there's nothing to replay at all, the new writer plugs into the same shared storage.*
 
-> 💬 *Why aren't 02 and 03 further apart? Because what's left in both cases is mostly the DNS update of the endpoint and the client's reconnection. Aurora's real head start shows when the client stops waiting for the DNS: RDS Proxy or the AWS Advanced Wrapper drivers ([related ideas](RELATED-DEMO-IDEAS.md#2-aurora-even-faster-with-rds-proxy-or-the-aws-advanced-wrapper)).*
+> 💬 *Why do 01 and 02 look alike on an idle database? Because what's left in both cases is mostly failure detection and the DNS update of the endpoint. Under load, 01 has more to recover. And Aurora goes even faster when the client stops waiting for the DNS: RDS Proxy or the AWS Advanced Wrapper drivers ([related ideas](RELATED-DEMO-IDEAS.md#2-aurora-even-faster-with-rds-proxy-or-the-aws-advanced-wrapper)).*
 
 Write the RTOs on the board: these are **your** numbers, measured in front of the class. If one run surprises you, that's a teaching moment too: a failover time is a distribution, not a constant.
 
