@@ -24,6 +24,8 @@ Chaque version est **indépendante** : sa pile, sa base, son agent, ses security
 
 > En production, les standbys lisibles de 02 et les readers de 03 sont un bonus en plus de la haute disponibilité (passage à l'échelle des lectures). Cette démo se concentre sur ce que les trois partagent : survivre à la perte de la primaire.
 
+**Et ensuite : [04 - Chaos engineering avec AWS FIS](04-chaos-engineering-with-aws-fis/README.fr.md).** Les mêmes bascules, sous forme de modèles d'expérience AWS FIS : un par version (deux pour la 02 : l'action native et un runbook Automation), plus la course en un clic. Reproductible, journalisé, audité. Sa propre stack, par-dessus les versions déployées.
+
 ## Fichiers
 
 | Fichier | Rôle |
@@ -33,14 +35,15 @@ Chaque version est **indépendante** : sa pile, sa base, son agent, ses security
 | [01-standby-multi-az/](01-standby-multi-az/) | Template + README (EN/FR) de la version 01 |
 | [02-multi-az-db-cluster/](02-multi-az-db-cluster/) | Template + README (EN/FR) de la version 02 |
 | [03-aurora-postgresql/](03-aurora-postgresql/) | Template + README (EN/FR) de la version 03 |
+| [04-chaos-engineering-with-aws-fis/](04-chaos-engineering-with-aws-fis/) | Template (expériences FIS, sa propre stack `quick-demo-rds-04-fis`) + README (EN/FR) de la version 04 |
 | [scripts/deploy.sh](scripts/deploy.sh) / [.ps1](scripts/deploy.ps1) | `--version` obligatoire : `00` (le réseau partagé seul), ou le réseau partagé puis `01`, `02`, `03`, `both` (01+02) ou `all`, en parallèle. Injecte l'agent dans les templates |
 | [scripts/cleanup.sh](scripts/cleanup.sh) / [.ps1](scripts/cleanup.ps1) | `--version` obligatoire, mêmes choix : supprime les versions, puis le réseau partagé quand plus aucune version ne l'utilise |
-| [RELATED-DEMO-IDEAS.fr.md](RELATED-DEMO-IDEAS.fr.md) | Future version 04 (Aurora Global Database) et démos connexes (RDS Proxy, read replicas, FIS...) |
+| [RELATED-DEMO-IDEAS.fr.md](RELATED-DEMO-IDEAS.fr.md) | Future version 05 (Aurora Global Database) et démos connexes (RDS Proxy, read replicas, FIS...) |
 
 ## Ce que l'agent prouve (et comment)
 
 - **Le RPO, prouvé :** l'agent garde la liste de toutes les écritures dont le COMMIT a été **confirmé**. Après la bascule, il vérifie que chacune est en base. Les écritures coupées pendant la panne, jamais confirmées, sont comptées à part : ce n'est pas une perte de données, puisque l'application n'a jamais reçu de confirmation.
-- **Le RTO, mesuré :** de la première écriture échouée à la première écriture confirmée, avec une nouvelle tentative fixe toutes les 0,5 s (précision : environ 2 secondes, le délai de connexion).
+- **Le RTO, mesuré :** de la première écriture échouée à la première écriture confirmée, avec une nouvelle tentative fixe toutes les 0,5 s (précision : environ 2 à 3 secondes : 2 s pour se connecter, 3 s pour qu'une écriture réponde). Une écriture sans réponse au bout de 3 s est abandonnée et comptée *in doubt* : sans ce délai, un COMMIT bloqué sur l'ancien writer retient le client longtemps après le retour de la base (90 s au lieu de 16 s, vu sur la version 02).
 - **Le mécanisme, montré :** chaque seconde, l'agent résout l'endpoint. On voit le nom DNS rester le même pendant que son IP passe dans une autre AZ : c'est ainsi que tous les clients suivent la bascule sans changer leur configuration.
 - **La lecture après écriture, mesurée (`db007 lag`, versions 02 et 03) :** le temps avant qu'une écriture commitée devienne lisible sur chaque reader, mesuré avec la seule horloge de l'agent, plus la part des lectures immédiates qui l'ont manquée. *Durable n'est pas lisible.*
 - **Aucun mot de passe nulle part :** RDS génère le mot de passe et le garde dans Secrets Manager (`ManageMasterUserPassword`). L'agent le lit avec le rôle de son instance.
@@ -74,7 +77,7 @@ Le final qui rend les différences visibles. Avec `--version all` : une course �
 Notez les RTO au tableau : ce sont **vos** chiffres, mesurés devant la salle. Si un essai vous surprend, c'est aussi un moment pédagogique : un temps de bascule est une distribution, pas une constante.
 
 ### La course à la lecture (02 et 03, +3 min)
-Même idée pour les readers : `db007 lag` dans l'agent de 02 et dans celui de 03, côte à côte, pendant une minute. Deux architectures, deux profils de lecture après écriture. Et une passerelle vers la future [version 04](RELATED-DEMO-IDEAS.fr.md#future-version-04--aurora-global-database-pour-le-module-rtorpo) : la même mesure, entre deux Régions.
+Même idée pour les readers : `db007 lag` dans l'agent de 02 et dans celui de 03, côte à côte, pendant une minute. Deux architectures, deux profils de lecture après écriture. Et une passerelle vers la future [version 05](RELATED-DEMO-IDEAS.fr.md#future-version-05--aurora-global-database-pour-le-module-rtorpo) : la même mesure, entre deux Régions.
 
 ## Dépannage (toutes les versions)
 
@@ -103,4 +106,4 @@ Vérifiez dans l'AWS Pricing Calculator pour votre Région, déployez juste avan
 ```powershell
 .\scripts\cleanup.ps1 -Version all -AwsProfile main -Region eu-west-1
 ```
-Aucun snapshot final n'est conservé (`DeletionPolicy: Delete`). Le réseau partagé part en dernier, et seulement quand plus aucune version n'existe : `--version 01` le garde si 02 ou 03 tournent encore. Suppression à la main dans la console ? Même ordre : les versions, puis `quick-demo-rds-00-vpc`.
+Aucun snapshot final n'est conservé (`DeletionPolicy: Delete`). Le réseau partagé part en dernier, et seulement quand plus aucune version n'existe : `--version 01` le garde si 02 ou 03 tournent encore. Suppression à la main dans la console ? Même ordre : les versions, puis `quick-demo-rds-00-vpc`. Les scripts ne touchent pas à la stack FIS de la version 04 (`quick-demo-rds-04-fis`) : [supprimez-la à part](04-chaos-engineering-with-aws-fis/README.fr.md#coût-et-nettoyage).

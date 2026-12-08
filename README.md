@@ -24,6 +24,8 @@ Each version is **independent**: its own stack, its own database, its own agent,
 
 > In real life, the readable standbys of 02 and the readers of 03 are a bonus on top of high availability (read scaling). This demo focuses on what all three share: surviving the loss of the primary.
 
+**And then: [04 - Chaos engineering with AWS FIS](04-chaos-engineering-with-aws-fis/README.md).** The same failovers, as AWS FIS experiment templates: one per version (two for 02: the native action and an Automation runbook), plus the race in one click. Repeatable, logged, audited. Its own stack, on top of the deployed versions.
+
 ## Files
 
 | File | Role |
@@ -33,14 +35,15 @@ Each version is **independent**: its own stack, its own database, its own agent,
 | [01-standby-multi-az/](01-standby-multi-az/) | Template + README (EN/FR) of version 01 |
 | [02-multi-az-db-cluster/](02-multi-az-db-cluster/) | Template + README (EN/FR) of version 02 |
 | [03-aurora-postgresql/](03-aurora-postgresql/) | Template + README (EN/FR) of version 03 |
+| [04-chaos-engineering-with-aws-fis/](04-chaos-engineering-with-aws-fis/) | Template (FIS experiments, own stack `quick-demo-rds-04-fis`) + README (EN/FR) of version 04 |
 | [scripts/deploy.sh](scripts/deploy.sh) / [.ps1](scripts/deploy.ps1) | `--version` required: `00` (the shared network alone), or the shared network then `01`, `02`, `03`, `both` (01+02) or `all`, in parallel. Injects the agent into the templates |
 | [scripts/cleanup.sh](scripts/cleanup.sh) / [.ps1](scripts/cleanup.ps1) | `--version` required, same choices: deletes the versions, then the shared network once no version uses it |
-| [RELATED-DEMO-IDEAS.md](RELATED-DEMO-IDEAS.md) | Future version 04 (Aurora Global Database) and related demos (RDS Proxy, read replicas, FIS...) |
+| [RELATED-DEMO-IDEAS.md](RELATED-DEMO-IDEAS.md) | Future version 05 (Aurora Global Database) and related demos (RDS Proxy, read replicas, FIS...) |
 
 ## What the Agent Proves (and How)
 
 - **RPO, proven:** the agent keeps the list of every write whose COMMIT was **acknowledged**. After the failover, it checks that each one is in the database. Writes cut during the failure, never acknowledged, are counted apart: they are not data loss, since the application never got a confirmation.
-- **RTO, measured:** from the first failed write to the first acknowledged one, with a fixed retry every 0.5 s (precision: about 2 seconds, the connection timeout).
+- **RTO, measured:** from the first failed write to the first acknowledged one, with a fixed retry every 0.5 s (precision: about 2 to 3 seconds: 2 s to connect, 3 s for a write to answer). A write that gets no answer within 3 s is abandoned and counted *in doubt*: without that deadline, a COMMIT stuck on the old writer holds the client long after the database is back (90 s instead of 16 s, seen on version 02).
 - **The mechanism, shown:** every second the agent resolves the endpoint. You see the DNS name stay the same while its IP moves to another AZ: that's how every client follows the failover without changing its configuration.
 - **Read after write, measured (`db007 lag`, versions 02 and 03):** the time until a committed write becomes readable on each reader, measured with the agent's single clock, plus the share of immediate reads that missed it. *Durable is not readable.*
 - **No password anywhere:** RDS generates the password and keeps it in Secrets Manager (`ManageMasterUserPassword`). The agent reads it with the role of its instance.
@@ -74,7 +77,7 @@ The finale that makes the differences visible. With `--version all`: a three-way
 Write the RTOs on the board: these are **your** numbers, measured in front of the class. If one run surprises you, that's a teaching moment too: a failover time is a distribution, not a constant.
 
 ### The Read Race (02 and 03, +3 min)
-Same idea for the readers: `db007 lag` in the agent of 02 and in the agent of 03, side by side, for a minute. Two architectures, two read-after-write profiles. And a bridge to the future [version 04](RELATED-DEMO-IDEAS.md#future-version-04-aurora-global-database-for-the-rtorpo-module): the same measure, between two Regions.
+Same idea for the readers: `db007 lag` in the agent of 02 and in the agent of 03, side by side, for a minute. Two architectures, two read-after-write profiles. And a bridge to the future [version 05](RELATED-DEMO-IDEAS.md#future-version-05-aurora-global-database-for-the-rtorpo-module): the same measure, between two Regions.
 
 ## Troubleshooting (all versions)
 
@@ -103,4 +106,4 @@ Check the AWS Pricing Calculator for your Region, deploy just before the demo, d
 ```powershell
 .\scripts\cleanup.ps1 -Version all -AwsProfile main -Region eu-west-1
 ```
-No final snapshot is kept (`DeletionPolicy: Delete`). The shared network goes last, and only when no version remains: `--version 01` keeps it if 02 or 03 still run. Deleting by hand in the console? Same order: the versions, then `quick-demo-rds-00-vpc`.
+No final snapshot is kept (`DeletionPolicy: Delete`). The shared network goes last, and only when no version remains: `--version 01` keeps it if 02 or 03 still run. Deleting by hand in the console? Same order: the versions, then `quick-demo-rds-00-vpc`. The FIS stack of version 04 (`quick-demo-rds-04-fis`) is left alone by the scripts: [delete it on its own](04-chaos-engineering-with-aws-fis/README.md#cost-and-cleanup).

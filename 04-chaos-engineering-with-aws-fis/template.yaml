@@ -1,0 +1,336 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Mission DB007 - version 04: the failovers of versions 01, 02 and 03 as AWS FIS experiment
+  templates (one per version, two for 02, plus the three-way race). Independent stack: the
+  targets are named by ARN, so it can be created before or after the versions it targets.
+
+# Targets use the fixed identifiers of versions 01, 02 and 03. A template can exist while its
+# database does not: the experiment then fails at start ("no target found"), nothing else breaks.
+
+Parameters:
+  Race02Method:
+    Type: String
+    Default: native
+    AllowedValues: [native, ssm]
+    Description: >-
+      How the race fails over version 02. native = the FIS action aws:rds:failover-db-cluster
+      (documented for Aurora, works on a Multi-AZ DB cluster too: tested in eu-west-1, 2026-12).
+      ssm = through the Automation runbook.
+
+Conditions:
+  Race02Native: !Equals [!Ref Race02Method, native]
+
+Resources:
+  # --- Logs: one line per experiment event (start, each action, end) -------------------------
+  ExperimentLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /aws/fis/quick-demo-db007
+      RetentionInDays: 7
+      Tags: [{ Key: Mission, Value: DB007 }]
+
+  # --- The role FIS assumes to run the experiments -----------------------------------------
+  ExperimentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: DB007 version 04 - assumed by AWS FIS to fail over the DB007 databases
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: fis.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        # rds:RebootDBInstance, rds:FailoverDBCluster, rds:Describe*, tag:GetResources
+        - arn:aws:iam::aws:policy/service-role/AWSFaultInjectionSimulatorRDSAccess
+      Policies:
+        - PolicyName: runbook-and-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: StartTheFailoverRunbook
+                Effect: Allow
+                Action: ssm:StartAutomationExecution
+                Resource:     # checked on the runbook AND on the new execution (both seen in rehearsal)
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${FailoverRunbook}'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:automation-definition/${FailoverRunbook}:*'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:automation-execution/*'
+              - Sid: FollowTheRunbook
+                Effect: Allow
+                Action: [ssm:GetAutomationExecution, ssm:StopAutomationExecution]
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:automation-execution/*'
+              - Sid: HandTheRunbookItsRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt RunbookRole.Arn
+                Condition:
+                  StringEquals: { 'iam:PassedToService': ssm.amazonaws.com }
+              - Sid: DeliverExperimentLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                Resource: '*'
+      Tags: [{ Key: Mission, Value: DB007 }]
+
+  # --- Plan B for version 02: an Automation runbook that calls FailoverDBCluster ----------
+  RunbookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: DB007 version 04 - assumed by the Systems Manager runbook that fails over version 02
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ssm.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: failover-version-02
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: rds:FailoverDBCluster
+                Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:quick-demo-db007-cluster'
+              - Effect: Allow
+                Action: rds:DescribeDBClusters
+                Resource: '*'
+      Tags: [{ Key: Mission, Value: DB007 }]
+
+  FailoverRunbook:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Automation
+      Content:
+        schemaVersion: '0.3'
+        description: >-
+          DB007 - fails over a DB cluster (FailoverDBCluster), then waits until it is available
+          again. Started by AWS FIS (action aws:ssm:start-automation-execution).
+        assumeRole: '{{ AutomationAssumeRole }}'
+        parameters:
+          DBClusterIdentifier:
+            type: String
+            default: quick-demo-db007-cluster
+          AutomationAssumeRole:
+            type: String
+            description: Role the runbook assumes (RunbookRole of this stack)
+        mainSteps:
+          - name: Failover
+            action: aws:executeAwsApi
+            inputs:
+              Service: rds
+              Api: FailoverDBCluster
+              DBClusterIdentifier: '{{ DBClusterIdentifier }}'
+          - name: LetItStart
+            action: aws:sleep
+            inputs:
+              Duration: PT15S
+          - name: WaitUntilAvailable
+            action: aws:waitForAwsResourceProperty
+            timeoutSeconds: 600
+            inputs:
+              Service: rds
+              Api: DescribeDBClusters
+              DBClusterIdentifier: '{{ DBClusterIdentifier }}'
+              PropertySelector: '$.DBClusters[0].Status'
+              DesiredValues: [available]
+      Tags: [{ Key: Mission, Value: DB007 }]
+
+  # --- The experiment templates ---------------------------------------------------------------
+  # No stop condition: each action is a single API call (a failover cannot be stopped halfway).
+  # Stop conditions matter for long faults (CPU stress, network disruption): see the README.
+
+  Experiment01:
+    Type: AWS::FIS::ExperimentTemplate
+    Properties:
+      Description: DB007 01 - reboot with failover of the Multi-AZ DB instance quick-demo-db007-standby
+      RoleArn: !GetAtt ExperimentRole.Arn
+      StopConditions: [{ Source: none }]
+      Targets:
+        Standby01:
+          ResourceType: aws:rds:db
+          ResourceArns:
+            - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:quick-demo-db007-standby'
+          SelectionMode: ALL
+      Actions:
+        Failover01:
+          ActionId: aws:rds:reboot-db-instances
+          Description: Reboot with failover (console equivalent - Actions, Reboot, Reboot with failover)
+          Parameters: { forceFailover: 'true' }
+          Targets: { DBInstances: Standby01 }
+      ExperimentOptions:
+        AccountTargeting: single-account
+        EmptyTargetResolutionMode: fail
+      LogConfiguration:
+        LogSchemaVersion: 2
+        CloudWatchLogsConfiguration: { LogGroupArn: !GetAtt ExperimentLogGroup.Arn }
+      Tags: { Name: DB007-01-reboot-with-failover, Mission: DB007 }
+
+  Experiment02Native:
+    Type: AWS::FIS::ExperimentTemplate
+    Properties:
+      Description: >-
+        DB007 02 native - FIS action failover-db-cluster on the Multi-AZ DB cluster
+        quick-demo-db007-cluster (documented for Aurora, works on a Multi-AZ DB cluster too)
+      RoleArn: !GetAtt ExperimentRole.Arn
+      StopConditions: [{ Source: none }]
+      Targets:
+        Cluster02:
+          ResourceType: aws:rds:cluster
+          ResourceArns:
+            - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:quick-demo-db007-cluster'
+          SelectionMode: ALL
+      Actions:
+        Failover02:
+          ActionId: aws:rds:failover-db-cluster
+          Description: Failover of the DB cluster (console equivalent - Actions, Failover)
+          Targets: { Clusters: Cluster02 }
+      ExperimentOptions:
+        AccountTargeting: single-account
+        EmptyTargetResolutionMode: fail
+      LogConfiguration:
+        LogSchemaVersion: 2
+        CloudWatchLogsConfiguration: { LogGroupArn: !GetAtt ExperimentLogGroup.Arn }
+      Tags: { Name: DB007-02-native-failover, Mission: DB007 }
+
+  Experiment02Ssm:
+    Type: AWS::FIS::ExperimentTemplate
+    Properties:
+      Description: >-
+        DB007 02 ssm - FIS starts the Automation runbook that calls FailoverDBCluster on the
+        Multi-AZ DB cluster quick-demo-db007-cluster, then waits until it is available
+      RoleArn: !GetAtt ExperimentRole.Arn
+      StopConditions: [{ Source: none }]
+      Targets: {}                   # the runbook action takes no target: the cluster is a runbook parameter
+      Actions:
+        Failover02:
+          ActionId: aws:ssm:start-automation-execution
+          Description: Runbook FailoverDBCluster, then wait for status available
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${FailoverRunbook}'
+            documentParameters: !Sub '{"DBClusterIdentifier": "quick-demo-db007-cluster", "AutomationAssumeRole": "${RunbookRole.Arn}"}'
+            maxDuration: PT15M
+      ExperimentOptions:
+        AccountTargeting: single-account
+        EmptyTargetResolutionMode: fail
+      LogConfiguration:
+        LogSchemaVersion: 2
+        CloudWatchLogsConfiguration: { LogGroupArn: !GetAtt ExperimentLogGroup.Arn }
+      Tags: { Name: DB007-02-ssm-failover, Mission: DB007 }
+
+  Experiment03:
+    Type: AWS::FIS::ExperimentTemplate
+    Properties:
+      Description: DB007 03 - FIS action failover-db-cluster on the Aurora cluster quick-demo-db007-aurora
+      RoleArn: !GetAtt ExperimentRole.Arn
+      StopConditions: [{ Source: none }]
+      Targets:
+        Aurora03:
+          ResourceType: aws:rds:cluster
+          ResourceArns:
+            - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:quick-demo-db007-aurora'
+          SelectionMode: ALL
+      Actions:
+        Failover03:
+          ActionId: aws:rds:failover-db-cluster
+          Description: Failover of the Aurora cluster (console equivalent - Actions, Failover)
+          Targets: { Clusters: Aurora03 }
+      ExperimentOptions:
+        AccountTargeting: single-account
+        EmptyTargetResolutionMode: fail
+      LogConfiguration:
+        LogSchemaVersion: 2
+        CloudWatchLogsConfiguration: { LogGroupArn: !GetAtt ExperimentLogGroup.Arn }
+      Tags: { Name: DB007-03-aurora-failover, Mission: DB007 }
+
+  ExperimentRace:
+    Type: AWS::FIS::ExperimentTemplate
+    Properties:
+      Description: >-
+        DB007 race - fails over 01, 02 and 03 at the same second (three parallel actions).
+        Needs all three versions deployed.
+      RoleArn: !GetAtt ExperimentRole.Arn
+      StopConditions: [{ Source: none }]
+      Targets:
+        Standby01:
+          ResourceType: aws:rds:db
+          ResourceArns:
+            - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:quick-demo-db007-standby'
+          SelectionMode: ALL
+        Cluster02: !If
+          - Race02Native
+          - ResourceType: aws:rds:cluster
+            ResourceArns:
+              - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:quick-demo-db007-cluster'
+            SelectionMode: ALL
+          - !Ref AWS::NoValue
+        Aurora03:
+          ResourceType: aws:rds:cluster
+          ResourceArns:
+            - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:quick-demo-db007-aurora'
+          SelectionMode: ALL
+      Actions:
+        # No StartAfter: the three actions start together.
+        Failover01:
+          ActionId: aws:rds:reboot-db-instances
+          Parameters: { forceFailover: 'true' }
+          Targets: { DBInstances: Standby01 }
+        Failover02: !If
+          - Race02Native
+          - ActionId: aws:rds:failover-db-cluster
+            Targets: { Clusters: Cluster02 }
+          - ActionId: aws:ssm:start-automation-execution
+            Parameters:
+              documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${FailoverRunbook}'
+              documentParameters: !Sub '{"DBClusterIdentifier": "quick-demo-db007-cluster", "AutomationAssumeRole": "${RunbookRole.Arn}"}'
+              maxDuration: PT15M
+        Failover03:
+          ActionId: aws:rds:failover-db-cluster
+          Targets: { Clusters: Aurora03 }
+      ExperimentOptions:
+        AccountTargeting: single-account
+        EmptyTargetResolutionMode: fail
+      LogConfiguration:
+        LogSchemaVersion: 2
+        CloudWatchLogsConfiguration: { LogGroupArn: !GetAtt ExperimentLogGroup.Arn }
+      Tags: { Name: !Sub 'DB007-race-02-${Race02Method}', Mission: DB007 }
+
+Outputs:
+  Start01:
+    Description: Start the experiment of version 01 (CloudShell or any shell with AWS credentials)
+    Value: !Sub 'aws fis start-experiment --region ${AWS::Region} --experiment-template-id ${Experiment01}'
+  Start02Native:
+    Description: Start the experiment of version 02, native FIS action
+    Value: !Sub 'aws fis start-experiment --region ${AWS::Region} --experiment-template-id ${Experiment02Native}'
+  Start02Ssm:
+    Description: Start the experiment of version 02, through the runbook
+    Value: !Sub 'aws fis start-experiment --region ${AWS::Region} --experiment-template-id ${Experiment02Ssm}'
+  Start03:
+    Description: Start the experiment of version 03
+    Value: !Sub 'aws fis start-experiment --region ${AWS::Region} --experiment-template-id ${Experiment03}'
+  StartRace:
+    Description: Start the race (01, 02 and 03 deployed)
+    Value: !Sub 'aws fis start-experiment --region ${AWS::Region} --experiment-template-id ${ExperimentRace}'
+  ExperimentRoleArn:
+    Description: Role to pick in the FIS console (step Service access) when building a template by hand
+    Value: !GetAtt ExperimentRole.Arn
+  RunbookName:
+    Description: The Automation runbook of plan B for version 02 (Systems Manager > Documents > Owned by me)
+    Value: !Ref FailoverRunbook
+  RunbookRoleArn:
+    Description: Value of the runbook parameter AutomationAssumeRole
+    Value: !GetAtt RunbookRole.Arn
+  ExperimentLogGroup:
+    Description: The experiment logs (CloudWatch > Log groups)
+    Value: !Ref ExperimentLogGroup
+  ExperimentTemplatesUrl:
+    Description: The FIS console, experiment templates list
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/fis/home?region=${AWS::Region}#ExperimentTemplates'

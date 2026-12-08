@@ -2,11 +2,11 @@
 
 *Version française : [RELATED-DEMO-IDEAS.fr.md](RELATED-DEMO-IDEAS.fr.md) - Back to the demo: [README.md](README.md)*
 
-Ideas that came up while building Mission DB007. Each one stays a **quick demo** of its own (15 to 20 minutes max), with a concrete story. Nothing here is built yet.
+Ideas that came up while building Mission DB007. Each one stays a **quick demo** of its own (15 to 20 minutes max), with a concrete story. Nothing here is built yet, except idea 6, which became [version 04](04-chaos-engineering-with-aws-fis/README.md).
 
-## Future Version 04: Aurora Global Database (for the RTO/RPO module)
+## Future Version 05: Aurora Global Database (for the RTO/RPO module)
 
-**Where it fits:** the part of the course dedicated to RTO and RPO. Versions 01 to 03 survive the loss of a **data center** with RPO = 0. Version 04 answers the next question from DataCorp's CTO: *"And if the whole Region goes down?"*
+**Where it fits:** the part of the course dedicated to RTO and RPO. Versions 01 to 03 survive the loss of a **data center** with RPO = 0. Version 05 answers the next question from DataCorp's CTO: *"And if the whole Region goes down?"*
 
 **What it is:** one primary Region (the writer) and one or more secondary Regions (read-only clusters). Replication happens at the storage level, with a lag typically under a second.
 
@@ -79,15 +79,17 @@ Ideas that came up while building Mission DB007. Each one stays a **quick demo**
 
 **Story:** an intern runs `DELETE FROM orders;` without a `WHERE`. Multi-AZ replicates the deletion to the standby **synchronously**: high availability doesn't protect against human errors.
 
-**Demo sketch:** point-in-time restore (PITR) to the minute before the mistake. The restore creates a **new instance with a new endpoint**: RTO of tens of minutes, RPO of about 5 minutes (latest restorable time). Each mechanism has its job: Multi-AZ for failures, backups and PITR for mistakes and corruption. Fits the RTO/RPO module next to version 04.
+**Demo sketch:** point-in-time restore (PITR) to the minute before the mistake. The restore creates a **new instance with a new endpoint**: RTO of tens of minutes, RPO of about 5 minutes (latest restorable time). Each mechanism has its job: Multi-AZ for failures, backups and PITR for mistakes and corruption. Fits the RTO/RPO module next to version 05.
 
 ## 5. The Client That Never Comes Back
 
 **Story:** after the failover, the database is back... but one application stays down. It cached the IP of the old primary (DNS cached forever, or a pool that never revalidates its connections).
 
-**Demo sketch:** a deliberately "badly configured" variant of the agent, side by side with the normal agent during a failover: one comes back, the other doesn't until it's restarted. Lesson: the RTO also depends on the client (DNS TTL, timeouts, pool validation), and that's one of the reasons RDS Proxy exists (idea 1).
+**Demo sketch:** a deliberately "badly configured" variant of the agent, side by side with the normal agent during a failover: one comes back, the other doesn't until it's restarted. Lesson: the RTO also depends on the client (DNS TTL, timeouts, pool validation), and that's one of the reasons RDS Proxy exists (idea 1). Real case seen on version 02: a COMMIT stuck on the old writer held the client for 90 s while the database was back after 16 s (the agent now has a 3 s write deadline; turning it off would make the "badly configured" variant).
 
 ## 6. Chaos Engineering with AWS FIS
+
+**Built:** [version 04](04-chaos-engineering-with-aws-fis/README.md), one experiment template per version, plus the race. Still open: a stop condition on a CloudWatch alarm, for a longer experiment (a series of failovers with `aws:fis:wait`).
 
 **For the CloudOps courses:** trigger the same failover from an **AWS Fault Injection Service** experiment template (RDS actions such as rebooting with forced failover, or failing over a cluster), with a **stop condition** on a CloudWatch alarm. The failover becomes a repeatable, scheduled, audited experiment rather than a manual click. Check which RDS actions FIS supports for each deployment type.
 

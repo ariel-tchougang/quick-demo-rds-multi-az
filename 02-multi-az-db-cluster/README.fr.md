@@ -48,6 +48,9 @@ Console RDS > sélectionner le **DB cluster** (pas une instance) > **Actions** >
 `BACK ... writes resumed after XX s - new primary ...` : typiquement **moins de 35 secondes**.
 > 💬 *Pourquoi plus rapide ? Pas de reprise après crash : le reader promu tournait déjà et était à jour. Ce qui reste, c'est surtout la mise à jour DNS de l'endpoint.*
 
+> **Retour du terrain : le client compte aussi.** En répétition, une écriture envoyée à l'ancien writer juste avant la bascule est restée bloquée au COMMIT : en réplication semi-synchrone, le COMMIT attend un reader, et ce reader était justement en train d'être promu. Le DNS avait basculé après 16 s, mais le client a attendu 90 s, jusqu'à ce que l'ancien writer ferme la connexion. `statement_timeout` ne couvre pas cette attente. L'agent abandonne maintenant une écriture après 3 s (la ligne `no answer after 3s, connection abandoned`), et la compte *in doubt*.
+> 💬 *La base était revenue après 16 secondes. Une application sans timeout côté client serait restée en panne 90 secondes. Le RTO s'écrit aussi dans la configuration de votre client.*
+
 ### 7. La preuve (2 min)
 `Ctrl+C` : même rapport de mission qu'en version 01, même **RPO = 0**, un **RTO** plus court. Même nuance sur les *writes in doubt*.
 

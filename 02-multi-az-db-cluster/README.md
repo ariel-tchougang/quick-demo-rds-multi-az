@@ -48,6 +48,9 @@ RDS console > select the **DB cluster** (not an instance) > **Actions** > **Fail
 `BACK ... writes resumed after XX s - new primary ...`: typically **under 35 seconds**.
 > 💬 *Why faster? No crash recovery: the promoted reader was already running and up to date. What's left is mostly the DNS update of the endpoint.*
 
+> **Field note: the client matters too.** In rehearsal, a write sent to the old writer just before the failover got stuck at COMMIT: with semi-synchronous replication, the COMMIT waits for a reader, and that reader was being promoted. The DNS had switched after 16 s, but the client waited 90 s, until the old writer closed the connection. `statement_timeout` doesn't cover that wait. The agent now gives up on a write after 3 s (the line `no answer after 3s, connection abandoned`), and counts it *in doubt*.
+> 💬 *The database was back after 16 seconds. An application without a client-side timeout would have been down for 90. The RTO is also written in your client's configuration.*
+
 ### 7. The proof (2 min)
 `Ctrl+C`: same mission report as version 01, same **RPO = 0**, a shorter **RTO**. Same nuance about the *writes in doubt*.
 

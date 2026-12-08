@@ -40,6 +40,11 @@ SUBNET_AZS = os.environ.get("DB007_SUBNET_AZS", "")
 
 WRITE_INTERVAL_S = 0.2      # 5 writes per second when the database is up
 RETRY_INTERVAL_S = 0.5      # fixed retry interval when it's down: a precise RTO measure
+# A write with no answer after this delay is abandoned (counted "in doubt"). Without it, a COMMIT
+# stuck on the old writer during a failover (a synchronous commit waiting for a standby that is
+# being promoted) holds the agent until that server closes the connection: 90 s seen on version 02,
+# while the DNS had switched after 16 s. statement_timeout does not cover the wait at COMMIT.
+WRITE_DEADLINE_S = 3.0
 
 LABEL = {
     "instance": "Multi-AZ DB instance (1 primary + 1 standby, not readable)",
@@ -207,18 +212,35 @@ def ensure_schema():
               PRIMARY KEY (run_id, seq))""")
 
 
+def cut_connection(conn, fired):
+    """Watchdog: shuts the TCP socket under a write that hangs, so the client gives up.
+    Not a cancel request on purpose: cancelling a COMMIT that waits for a standby makes
+    PostgreSQL return success for a transaction that may not be replicated."""
+    fired.set()
+    try:
+        with socket.socket(fileno=os.dup(conn.fileno())) as sock:
+            sock.shutdown(socket.SHUT_RDWR)
+    except Exception:
+        pass
+
+
 def write_once(mission):
     """One INSERT on a fresh connection (fresh DNS lookup too). Returns the writer IP or None."""
     mission.seq += 1
     seq, sent = mission.seq, False
+    fired = threading.Event()
     try:
         conn = connect()
+        watchdog = threading.Timer(WRITE_DEADLINE_S, cut_connection, args=(conn, fired))
+        watchdog.daemon = True
         try:
             sent = True
+            watchdog.start()
             row = conn.execute(
                 "INSERT INTO db007_events (run_id, seq) VALUES (%s, %s) RETURNING host(writer_ip)",
                 (mission.run_id, seq)).fetchone()
         finally:
+            watchdog.cancel()
             try:
                 conn.close()
             except Exception:
@@ -229,7 +251,9 @@ def write_once(mission):
         if sent:
             mission.in_doubt.add(seq)
         message = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
-        if "password authentication failed" in message:
+        if fired.is_set():
+            message = f"no answer after {WRITE_DEADLINE_S:.0f}s, connection abandoned (stuck on the old writer?)"
+        elif "password authentication failed" in message:
             credentials(refresh=True)       # the managed secret was rotated
         mission.last_error = message[:90]
         return None

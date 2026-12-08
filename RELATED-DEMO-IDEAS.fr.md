@@ -2,11 +2,11 @@
 
 *English version: [RELATED-DEMO-IDEAS.md](RELATED-DEMO-IDEAS.md) - Retour à la démo : [README.fr.md](README.fr.md)*
 
-Des idées apparues en construisant la mission DB007. Chacune reste une **quick demo** à part entière (15 à 20 minutes maximum), avec une histoire concrète. Rien ici n'est encore construit.
+Des idées apparues en construisant la mission DB007. Chacune reste une **quick demo** à part entière (15 à 20 minutes maximum), avec une histoire concrète. Rien ici n'est encore construit, sauf l'idée 6, devenue la [version 04](04-chaos-engineering-with-aws-fis/README.fr.md).
 
-## Future version 04 : Aurora Global Database (pour le module RTO/RPO)
+## Future version 05 : Aurora Global Database (pour le module RTO/RPO)
 
-**Où elle se place :** dans la partie du cours consacrée au RTO et au RPO. Les versions 01 à 03 survivent à la perte d'un **data center** avec un RPO = 0. La version 04 répond à la question suivante du CTO de DataCorp : *« Et si toute la Région tombe ? »*
+**Où elle se place :** dans la partie du cours consacrée au RTO et au RPO. Les versions 01 à 03 survivent à la perte d'un **data center** avec un RPO = 0. La version 05 répond à la question suivante du CTO de DataCorp : *« Et si toute la Région tombe ? »*
 
 **Ce que c'est :** une Région primaire (le writer) et une ou plusieurs Régions secondaires (clusters en lecture seule). La réplication se fait au niveau du stockage, avec un retard typiquement inférieur à une seconde.
 
@@ -79,15 +79,17 @@ Des idées apparues en construisant la mission DB007. Chacune reste une **quick 
 
 **Histoire :** un stagiaire lance `DELETE FROM orders;` sans `WHERE`. Le Multi-AZ réplique la suppression vers la standby **de façon synchrone** : la haute disponibilité ne protège pas contre les erreurs humaines.
 
-**Esquisse de démo :** restauration à un instant donné (PITR) à la minute qui précède l'erreur. La restauration crée une **nouvelle instance avec un nouvel endpoint** : RTO de plusieurs dizaines de minutes, RPO d'environ 5 minutes (dernier instant restaurable). Chaque mécanisme a son rôle : le Multi-AZ pour les pannes, les sauvegardes et le PITR pour les erreurs et la corruption. Trouve sa place dans le module RTO/RPO, à côté de la version 04.
+**Esquisse de démo :** restauration à un instant donné (PITR) à la minute qui précède l'erreur. La restauration crée une **nouvelle instance avec un nouvel endpoint** : RTO de plusieurs dizaines de minutes, RPO d'environ 5 minutes (dernier instant restaurable). Chaque mécanisme a son rôle : le Multi-AZ pour les pannes, les sauvegardes et le PITR pour les erreurs et la corruption. Trouve sa place dans le module RTO/RPO, à côté de la version 05.
 
 ## 5. Le client qui ne revient jamais
 
 **Histoire :** après la bascule, la base est revenue... mais une application reste en panne. Elle avait mis en cache l'IP de l'ancienne primaire (DNS mis en cache pour toujours, ou un pool qui ne revalide jamais ses connexions).
 
-**Esquisse de démo :** une variante volontairement « mal configurée » de l'agent, côte à côte avec l'agent normal pendant une bascule : l'un revient, l'autre non tant qu'on ne le redémarre pas. Leçon : le RTO dépend aussi du client (TTL DNS, délais d'attente, validation du pool), et c'est une des raisons d'être de RDS Proxy (idée 1).
+**Esquisse de démo :** une variante volontairement « mal configurée » de l'agent, côte à côte avec l'agent normal pendant une bascule : l'un revient, l'autre non tant qu'on ne le redémarre pas. Leçon : le RTO dépend aussi du client (TTL DNS, délais d'attente, validation du pool), et c'est une des raisons d'être de RDS Proxy (idée 1). Cas réel vu sur la version 02 : un COMMIT bloqué sur l'ancien writer a retenu le client 90 s alors que la base était revenue après 16 s (l'agent a maintenant un délai de 3 s par écriture ; le désactiver donnerait la variante « mal configurée »).
 
 ## 6. Chaos engineering avec AWS FIS
+
+**Construit :** [version 04](04-chaos-engineering-with-aws-fis/README.fr.md), un modèle d'expérience par version, plus la course. Reste ouvert : une condition d'arrêt sur une alarme CloudWatch, pour une expérience plus longue (une série de bascules avec `aws:fis:wait`).
 
 **Pour les formations CloudOps :** déclencher la même bascule depuis un modèle d'expérience **AWS Fault Injection Service** (actions RDS comme le reboot avec bascule forcée, ou la bascule d'un cluster), avec une **condition d'arrêt** sur une alarme CloudWatch. La bascule devient une expérience reproductible, planifiée et auditée, plutôt qu'un clic manuel. Vérifier quelles actions RDS FIS supporte pour chaque type de déploiement.
 
