@@ -74,7 +74,7 @@ The finale that makes the differences visible. With `--version all`: a three-way
 
 > Load and accuracy: if `DOWN ... no answer after 3s` lines show up **before** the failover, the database is saturated: use `--load 1`. On Aurora (03), heavy writes are billed as I/O: a few minutes cost cents, not more.
 
-> **Version 02, one failover at a time:** after a failover, the former writer is rebuilt as a reader (event *Recovery of the DB instance has started*, then *... is complete*): about **10 to 15 minutes**. A new failover requested in that window is **accepted, then deferred** until the cluster is healthy again (seen in rehearsal: requested at 12:35, done at 12:42). Before a new run, `db007 events` must show *Recovery of the DB instance is complete*.
+> **Version 02, one failover at a time:** after a failover, the former writer is rebuilt as a reader (event *Recovery of the DB instance has started*, then *... is complete*): about **10 to 15 minutes**. A new failover requested in that window is **accepted, then deferred** until the cluster is healthy again (seen in rehearsal: requested at 12:35, done at 12:42). Before a new run, `db007 events` must show *Recovery of the DB instance is complete*. The experiments of [version 04](04-chaos-engineering-with-aws-fis/README.md#an-experiment-in-three-acts) check it for you, and refuse to fail over until then.
 
 > 💬 *Same promise on data (RPO 0), three architectures. 01: the standby must start up as a primary. 02: the standbys are PostgreSQL instances already running and replaying. 03: there's nothing to replay at all, the new writer plugs into the same shared storage.*
 

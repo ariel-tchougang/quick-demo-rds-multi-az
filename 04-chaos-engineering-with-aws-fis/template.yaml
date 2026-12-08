@@ -1,11 +1,22 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   Mission DB007 - version 04: the failovers of versions 01, 02 and 03 as AWS FIS experiment
-  templates (one per version, two for 02, plus the three-way race). Independent stack: the
-  targets are named by ARN, so it can be created before or after the versions it targets.
+  templates (one per version, two for 02, plus the three-way race). Each experiment runs three
+  actions in a row: check the steady state, fail over, observe until the failover really happened.
 
-# Targets use the fixed identifiers of versions 01, 02 and 03. A template can exist while its
-# database does not: the experiment then fails at start ("no target found"), nothing else breaks.
+# Targets use the fixed identifiers of versions 01, 02 and 03: this stack imports nothing and can
+# be created before or after the versions. A template whose database does not exist simply fails
+# at its first action.
+#
+# The three actions of an experiment:
+#   CheckXX    runbook PreFailoverCheck: is the database ready to fail over (available, no instance
+#              still recovering from a previous failover)? Notes the writer (01: the AZ) in
+#              Parameter Store. If not ready: the experiment stops BEFORE the failover.
+#   FailoverXX the failover itself (native FIS action, or the runbook Failover for 02-ssm). A native
+#              action finishes as soon as RDS accepts the request.
+#   WaitXX     runbook PostFailoverWait: waits until the writer (01: the AZ) is different from the
+#              one noted by CheckXX, and the database is available again. Up to 27 minutes.
+# FIS actions cannot pass data to each other: Parameter Store is their shared memory.
 
 Parameters:
   Race02Method:
@@ -31,11 +42,37 @@ Resources:
       RetentionInDays: 7
       Tags: [{ Key: Mission, Value: DB007 }]
 
+  # --- Shared memory between CheckXX and WaitXX: the writer (or AZ) before the failover ------
+  Before01Parameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /db007/fis/01/before
+      Type: String
+      Value: not-recorded-yet
+      Description: DB007 01 - AZ of the primary before the last FIS failover (written by PreFailoverCheck)
+      Tags: { Mission: DB007 }
+  Before02Parameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /db007/fis/02/before
+      Type: String
+      Value: not-recorded-yet
+      Description: DB007 02 - writer instance before the last FIS failover (written by PreFailoverCheck)
+      Tags: { Mission: DB007 }
+  Before03Parameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /db007/fis/03/before
+      Type: String
+      Value: not-recorded-yet
+      Description: DB007 03 - writer instance before the last FIS failover (written by PreFailoverCheck)
+      Tags: { Mission: DB007 }
+
   # --- The role FIS assumes to run the experiments -----------------------------------------
   ExperimentRole:
     Type: AWS::IAM::Role
     Properties:
-      Description: DB007 version 04 - assumed by AWS FIS to fail over the DB007 databases
+      Description: DB007 version 04 - assumed by AWS FIS to check, fail over and observe the DB007 databases
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -48,22 +85,22 @@ Resources:
         # rds:RebootDBInstance, rds:FailoverDBCluster, rds:Describe*, tag:GetResources
         - arn:aws:iam::aws:policy/service-role/AWSFaultInjectionSimulatorRDSAccess
       Policies:
-        - PolicyName: runbook-and-logs
+        - PolicyName: runbooks-and-logs
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - Sid: StartTheFailoverRunbook
+              - Sid: StartTheRunbooks
                 Effect: Allow
                 Action: ssm:StartAutomationExecution
                 Resource:     # checked on the runbook AND on the new execution (both seen in rehearsal)
-                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${FailoverRunbook}'
-                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:automation-definition/${FailoverRunbook}:*'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${AWS::StackName}-*'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:automation-definition/${AWS::StackName}-*:*'
                   - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:automation-execution/*'
-              - Sid: FollowTheRunbook
+              - Sid: FollowTheRunbooks
                 Effect: Allow
                 Action: [ssm:GetAutomationExecution, ssm:StopAutomationExecution]
                 Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:automation-execution/*'
-              - Sid: HandTheRunbookItsRole
+              - Sid: HandTheRunbooksTheirRole
                 Effect: Allow
                 Action: iam:PassRole
                 Resource: !GetAtt RunbookRole.Arn
@@ -79,11 +116,11 @@ Resources:
                 Resource: '*'
       Tags: [{ Key: Mission, Value: DB007 }]
 
-  # --- Plan B for version 02: an Automation runbook that calls FailoverDBCluster ----------
+  # --- The role the runbooks assume ---------------------------------------------------------
   RunbookRole:
     Type: AWS::IAM::Role
     Properties:
-      Description: DB007 version 04 - assumed by the Systems Manager runbook that fails over version 02
+      Description: DB007 version 04 - assumed by the Systems Manager runbooks (check, fail over 02, observe)
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -93,18 +130,160 @@ Resources:
             Condition:
               StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
       Policies:
-        - PolicyName: failover-version-02
+        - PolicyName: check-failover-observe
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - Effect: Allow
+              - Sid: FailOverVersion02
+                Effect: Allow
                 Action: rds:FailoverDBCluster
                 Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:quick-demo-db007-cluster'
-              - Effect: Allow
-                Action: rds:DescribeDBClusters
+              - Sid: ReadTheDatabases
+                Effect: Allow
+                Action: [rds:DescribeDBInstances, rds:DescribeDBClusters, rds:DescribeEvents]
                 Resource: '*'
+              - Sid: SharedMemory
+                Effect: Allow
+                Action: [ssm:GetParameter, ssm:PutParameter]
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/db007/fis/*'
       Tags: [{ Key: Mission, Value: DB007 }]
 
+  # --- Runbook 1: the steady-state check, before the failover ------------------------------
+  PreFailoverCheckRunbook:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Automation
+      Content:
+        schemaVersion: '0.3'
+        description: >-
+          DB007 - before a failover: checks that the database can fail over now, and notes the
+          writer (DB instance: its AZ) in Parameter Store for PostFailoverWait.
+        assumeRole: '{{ AutomationAssumeRole }}'
+        parameters:
+          AutomationAssumeRole: { type: String }
+          ResourceType: { type: String, allowedValues: [instance, cluster] }
+          ResourceId: { type: String }
+          ParameterName: { type: String }
+        mainSteps:
+          - name: CheckAndNoteTheWriter
+            action: aws:executeScript
+            timeoutSeconds: 120
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                ResourceType: '{{ ResourceType }}'
+                ResourceId: '{{ ResourceId }}'
+                ParameterName: '{{ ParameterName }}'
+              Script: |-
+                import boto3
+
+                READY = ("available", "backing-up")     # a backup in progress does not prevent a failover
+
+
+                def handler(events, context):
+                    rds = boto3.client("rds")
+                    kind, rid = events["ResourceType"], events["ResourceId"]
+                    if kind == "instance":
+                        db = rds.describe_db_instances(DBInstanceIdentifier=rid)["DBInstances"][0]
+                        if db["DBInstanceStatus"] not in READY:
+                            raise Exception(f"{rid} is {db['DBInstanceStatus']}, not available: no failover now")
+                        if not db.get("MultiAZ"):
+                            raise Exception(f"{rid} is not Multi-AZ: nothing to fail over to")
+                        before, instances = db["AvailabilityZone"], [rid]
+                    else:
+                        cluster = rds.describe_db_clusters(DBClusterIdentifier=rid)["DBClusters"][0]
+                        if cluster["Status"] not in READY:
+                            raise Exception(f"{rid} is {cluster['Status']}, not available: no failover now")
+                        members = cluster["DBClusterMembers"]
+                        before = [m["DBInstanceIdentifier"] for m in members if m["IsClusterWriter"]][0]
+                        instances = [m["DBInstanceIdentifier"] for m in members]
+                        for db in rds.describe_db_instances(
+                                Filters=[{"Name": "db-cluster-id", "Values": [rid]}])["DBInstances"]:
+                            if db["DBInstanceStatus"] not in READY:
+                                raise Exception(f"{db['DBInstanceIdentifier']} is {db['DBInstanceStatus']}:"
+                                                " wait until every instance is available")
+                    # After a failover, RDS rebuilds the former writer for 10 to 15 minutes. A new
+                    # failover requested meanwhile is accepted, then deferred: refuse it here instead.
+                    for instance in instances:
+                        state = None
+                        found = rds.describe_events(SourceIdentifier=instance, SourceType="db-instance",
+                                                    Duration=180)["Events"]
+                        for event in sorted(found, key=lambda e: e["Date"]):
+                            if event["Message"].startswith("Recovery of the DB instance has started"):
+                                state = "started"
+                            elif event["Message"].startswith("Recovery of the DB instance is complete"):
+                                state = "complete"
+                        if state == "started":
+                            raise Exception(f"{instance} is still recovering from the previous failover"
+                                            " ('Recovery of the DB instance has started', not complete yet):"
+                                            " RDS would defer the failover. Try again after 'Recovery of the"
+                                            " DB instance is complete' (db007 events).")
+                    boto3.client("ssm").put_parameter(Name=events["ParameterName"], Value=before, Overwrite=True)
+                    return {"Before": before}
+      Tags: [{ Key: Mission, Value: DB007 }]
+
+  # --- Runbook 2: the observer, after the failover -----------------------------------------
+  PostFailoverWaitRunbook:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Automation
+      Content:
+        schemaVersion: '0.3'
+        description: >-
+          DB007 - after a failover request: waits until the writer (DB instance: its AZ) differs
+          from the one PreFailoverCheck noted, and the database is available. Up to 27 minutes
+          (3 attempts of 9: a script step lasts 10 minutes at most).
+        assumeRole: '{{ AutomationAssumeRole }}'
+        parameters:
+          AutomationAssumeRole: { type: String }
+          ResourceType: { type: String, allowedValues: [instance, cluster] }
+          ResourceId: { type: String }
+          ParameterName: { type: String }
+        mainSteps:
+          - name: WaitForTheNewWriter
+            action: aws:executeScript
+            timeoutSeconds: 600         # the maximum for a script step...
+            maxAttempts: 3              # ...so up to 3 attempts of 9 minutes: 27 minutes in all
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                ResourceType: '{{ ResourceType }}'
+                ResourceId: '{{ ResourceId }}'
+                ParameterName: '{{ ParameterName }}'
+              Script: |-
+                import time
+
+                import boto3
+
+                READY = ("available", "backing-up")     # a backup in progress does not prevent a failover
+
+
+                def handler(events, context):
+                    rds = boto3.client("rds")
+                    kind, rid = events["ResourceType"], events["ResourceId"]
+                    before = boto3.client("ssm").get_parameter(Name=events["ParameterName"])["Parameter"]["Value"]
+                    deadline = time.time() + 540
+                    while True:
+                        if kind == "instance":
+                            db = rds.describe_db_instances(DBInstanceIdentifier=rid)["DBInstances"][0]
+                            now, ready = db["AvailabilityZone"], db["DBInstanceStatus"] in READY
+                        else:
+                            cluster = rds.describe_db_clusters(DBClusterIdentifier=rid)["DBClusters"][0]
+                            writers = [m["DBInstanceIdentifier"] for m in cluster["DBClusterMembers"]
+                                       if m["IsClusterWriter"]]
+                            now = writers[0] if writers else "none"
+                            ready = cluster["Status"] in READY
+                        if now != before and ready:
+                            return {"Before": before, "After": now}
+                        if time.time() > deadline:
+                            raise Exception(f"no failover seen in this 9-minute attempt: still {now}"
+                                            f" (before: {before}, available: {ready})")
+                        time.sleep(5)
+      Tags: [{ Key: Mission, Value: DB007 }]
+
+  # --- Runbook 3: the failover of 02 through the RDS API (experiment 02-ssm) ---------------
   FailoverRunbook:
     Type: AWS::SSM::Document
     Properties:
@@ -112,16 +291,12 @@ Resources:
       Content:
         schemaVersion: '0.3'
         description: >-
-          DB007 - fails over a DB cluster (FailoverDBCluster), then waits until it is available
-          again. Started by AWS FIS (action aws:ssm:start-automation-execution).
+          DB007 - fails over a DB cluster (RDS API FailoverDBCluster). Started by AWS FIS
+          (action aws:ssm:start-automation-execution): how to inject any API FIS has no action for.
         assumeRole: '{{ AutomationAssumeRole }}'
         parameters:
-          DBClusterIdentifier:
-            type: String
-            default: quick-demo-db007-cluster
-          AutomationAssumeRole:
-            type: String
-            description: Role the runbook assumes (RunbookRole of this stack)
+          AutomationAssumeRole: { type: String }
+          DBClusterIdentifier: { type: String, default: quick-demo-db007-cluster }
         mainSteps:
           - name: Failover
             action: aws:executeAwsApi
@@ -129,29 +304,16 @@ Resources:
               Service: rds
               Api: FailoverDBCluster
               DBClusterIdentifier: '{{ DBClusterIdentifier }}'
-          - name: LetItStart
-            action: aws:sleep
-            inputs:
-              Duration: PT15S
-          - name: WaitUntilAvailable
-            action: aws:waitForAwsResourceProperty
-            timeoutSeconds: 600
-            inputs:
-              Service: rds
-              Api: DescribeDBClusters
-              DBClusterIdentifier: '{{ DBClusterIdentifier }}'
-              PropertySelector: '$.DBClusters[0].Status'
-              DesiredValues: [available]
       Tags: [{ Key: Mission, Value: DB007 }]
 
   # --- The experiment templates ---------------------------------------------------------------
-  # No stop condition: each action is a single API call (a failover cannot be stopped halfway).
-  # Stop conditions matter for long faults (CPU stress, network disruption): see the README.
+  # No stop condition: each failover is a single API call (it cannot be stopped halfway), and
+  # the CheckXX action already refuses to start when the database is not ready.
 
   Experiment01:
     Type: AWS::FIS::ExperimentTemplate
     Properties:
-      Description: DB007 01 - reboot with failover of the Multi-AZ DB instance quick-demo-db007-standby
+      Description: DB007 01 - check, reboot with failover, observe - Multi-AZ DB instance quick-demo-db007-standby
       RoleArn: !GetAtt ExperimentRole.Arn
       StopConditions: [{ Source: none }]
       Targets:
@@ -161,11 +323,27 @@ Resources:
             - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:quick-demo-db007-standby'
           SelectionMode: ALL
       Actions:
+        Check01:
+          ActionId: aws:ssm:start-automation-execution
+          Description: Steady state - available and Multi-AZ, notes the AZ of the primary
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PreFailoverCheckRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "instance", "ResourceId": "quick-demo-db007-standby", "ParameterName": "${Before01Parameter}"}'
+            maxDuration: PT5M
         Failover01:
           ActionId: aws:rds:reboot-db-instances
-          Description: Reboot with failover (console equivalent - Actions, Reboot, Reboot with failover)
+          Description: Reboot with failover (console - Actions, Reboot, Reboot with failover)
           Parameters: { forceFailover: 'true' }
           Targets: { DBInstances: Standby01 }
+          StartAfter: [Check01]
+        Wait01:
+          ActionId: aws:ssm:start-automation-execution
+          Description: Waits until the primary runs in the other AZ and is available
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PostFailoverWaitRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "instance", "ResourceId": "quick-demo-db007-standby", "ParameterName": "${Before01Parameter}"}'
+            maxDuration: PT30M
+          StartAfter: [Failover01]
       ExperimentOptions:
         AccountTargeting: single-account
         EmptyTargetResolutionMode: fail
@@ -178,8 +356,8 @@ Resources:
     Type: AWS::FIS::ExperimentTemplate
     Properties:
       Description: >-
-        DB007 02 native - FIS action failover-db-cluster on the Multi-AZ DB cluster
-        quick-demo-db007-cluster (documented for Aurora, works on a Multi-AZ DB cluster too)
+        DB007 02 native - check, FIS action failover-db-cluster, observe - Multi-AZ DB cluster
+        quick-demo-db007-cluster (action documented for Aurora, works on a Multi-AZ DB cluster too)
       RoleArn: !GetAtt ExperimentRole.Arn
       StopConditions: [{ Source: none }]
       Targets:
@@ -189,10 +367,26 @@ Resources:
             - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:quick-demo-db007-cluster'
           SelectionMode: ALL
       Actions:
+        Check02:
+          ActionId: aws:ssm:start-automation-execution
+          Description: Steady state - cluster and instances available, no recovery in progress; notes the writer
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PreFailoverCheckRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "cluster", "ResourceId": "quick-demo-db007-cluster", "ParameterName": "${Before02Parameter}"}'
+            maxDuration: PT5M
         Failover02:
           ActionId: aws:rds:failover-db-cluster
-          Description: Failover of the DB cluster (console equivalent - Actions, Failover)
+          Description: Failover of the DB cluster (console - Actions, Failover)
           Targets: { Clusters: Cluster02 }
+          StartAfter: [Check02]
+        Wait02:
+          ActionId: aws:ssm:start-automation-execution
+          Description: Waits until another instance is the writer and the cluster is available
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PostFailoverWaitRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "cluster", "ResourceId": "quick-demo-db007-cluster", "ParameterName": "${Before02Parameter}"}'
+            maxDuration: PT30M
+          StartAfter: [Failover02]
       ExperimentOptions:
         AccountTargeting: single-account
         EmptyTargetResolutionMode: fail
@@ -205,19 +399,35 @@ Resources:
     Type: AWS::FIS::ExperimentTemplate
     Properties:
       Description: >-
-        DB007 02 ssm - FIS starts the Automation runbook that calls FailoverDBCluster on the
-        Multi-AZ DB cluster quick-demo-db007-cluster, then waits until it is available
+        DB007 02 ssm - check, runbook FailoverDBCluster, observe - Multi-AZ DB cluster
+        quick-demo-db007-cluster
       RoleArn: !GetAtt ExperimentRole.Arn
       StopConditions: [{ Source: none }]
-      Targets: {}                   # the runbook action takes no target: the cluster is a runbook parameter
+      Targets: {}                   # the runbooks take no FIS target: the cluster is a runbook parameter
       Actions:
+        Check02:
+          ActionId: aws:ssm:start-automation-execution
+          Description: Steady state - cluster and instances available, no recovery in progress; notes the writer
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PreFailoverCheckRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "cluster", "ResourceId": "quick-demo-db007-cluster", "ParameterName": "${Before02Parameter}"}'
+            maxDuration: PT5M
         Failover02:
           ActionId: aws:ssm:start-automation-execution
-          Description: Runbook FailoverDBCluster, then wait for status available
+          Description: Runbook - RDS API FailoverDBCluster
           Parameters:
             documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${FailoverRunbook}'
-            documentParameters: !Sub '{"DBClusterIdentifier": "quick-demo-db007-cluster", "AutomationAssumeRole": "${RunbookRole.Arn}"}'
-            maxDuration: PT15M
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "DBClusterIdentifier": "quick-demo-db007-cluster"}'
+            maxDuration: PT5M
+          StartAfter: [Check02]
+        Wait02:
+          ActionId: aws:ssm:start-automation-execution
+          Description: Waits until another instance is the writer and the cluster is available
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PostFailoverWaitRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "cluster", "ResourceId": "quick-demo-db007-cluster", "ParameterName": "${Before02Parameter}"}'
+            maxDuration: PT30M
+          StartAfter: [Failover02]
       ExperimentOptions:
         AccountTargeting: single-account
         EmptyTargetResolutionMode: fail
@@ -229,7 +439,7 @@ Resources:
   Experiment03:
     Type: AWS::FIS::ExperimentTemplate
     Properties:
-      Description: DB007 03 - FIS action failover-db-cluster on the Aurora cluster quick-demo-db007-aurora
+      Description: DB007 03 - check, FIS action failover-db-cluster, observe - Aurora cluster quick-demo-db007-aurora
       RoleArn: !GetAtt ExperimentRole.Arn
       StopConditions: [{ Source: none }]
       Targets:
@@ -239,10 +449,26 @@ Resources:
             - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:quick-demo-db007-aurora'
           SelectionMode: ALL
       Actions:
+        Check03:
+          ActionId: aws:ssm:start-automation-execution
+          Description: Steady state - cluster and instances available; notes the writer
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PreFailoverCheckRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "cluster", "ResourceId": "quick-demo-db007-aurora", "ParameterName": "${Before03Parameter}"}'
+            maxDuration: PT5M
         Failover03:
           ActionId: aws:rds:failover-db-cluster
-          Description: Failover of the Aurora cluster (console equivalent - Actions, Failover)
+          Description: Failover of the Aurora cluster (console - Actions, Failover)
           Targets: { Clusters: Aurora03 }
+          StartAfter: [Check03]
+        Wait03:
+          ActionId: aws:ssm:start-automation-execution
+          Description: Waits until the other instance is the writer and the cluster is available
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PostFailoverWaitRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "cluster", "ResourceId": "quick-demo-db007-aurora", "ParameterName": "${Before03Parameter}"}'
+            maxDuration: PT30M
+          StartAfter: [Failover03]
       ExperimentOptions:
         AccountTargeting: single-account
         EmptyTargetResolutionMode: fail
@@ -255,8 +481,8 @@ Resources:
     Type: AWS::FIS::ExperimentTemplate
     Properties:
       Description: >-
-        DB007 race - fails over 01, 02 and 03 at the same second (three parallel actions).
-        Needs all three versions deployed.
+        DB007 race - checks 01, 02 and 03, then fails all three over at the same second, then
+        observes each one. Needs all three versions deployed.
       RoleArn: !GetAtt ExperimentRole.Arn
       StopConditions: [{ Source: none }]
       Targets:
@@ -278,23 +504,68 @@ Resources:
             - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:quick-demo-db007-aurora'
           SelectionMode: ALL
       Actions:
-        # No StartAfter: the three actions start together.
+        # 1. The three checks, together. If one fails, the experiment stops: no failover at all.
+        Check01:
+          ActionId: aws:ssm:start-automation-execution
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PreFailoverCheckRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "instance", "ResourceId": "quick-demo-db007-standby", "ParameterName": "${Before01Parameter}"}'
+            maxDuration: PT5M
+        Check02:
+          ActionId: aws:ssm:start-automation-execution
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PreFailoverCheckRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "cluster", "ResourceId": "quick-demo-db007-cluster", "ParameterName": "${Before02Parameter}"}'
+            maxDuration: PT5M
+        Check03:
+          ActionId: aws:ssm:start-automation-execution
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PreFailoverCheckRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "cluster", "ResourceId": "quick-demo-db007-aurora", "ParameterName": "${Before03Parameter}"}'
+            maxDuration: PT5M
+        # 2. The three failovers, at the same second: each one waits for ALL the checks.
         Failover01:
           ActionId: aws:rds:reboot-db-instances
           Parameters: { forceFailover: 'true' }
           Targets: { DBInstances: Standby01 }
+          StartAfter: [Check01, Check02, Check03]
         Failover02: !If
           - Race02Native
           - ActionId: aws:rds:failover-db-cluster
             Targets: { Clusters: Cluster02 }
+            StartAfter: [Check01, Check02, Check03]
           - ActionId: aws:ssm:start-automation-execution
             Parameters:
               documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${FailoverRunbook}'
-              documentParameters: !Sub '{"DBClusterIdentifier": "quick-demo-db007-cluster", "AutomationAssumeRole": "${RunbookRole.Arn}"}'
-              maxDuration: PT15M
+              documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "DBClusterIdentifier": "quick-demo-db007-cluster"}'
+              maxDuration: PT5M
+            StartAfter: [Check01, Check02, Check03]
         Failover03:
           ActionId: aws:rds:failover-db-cluster
           Targets: { Clusters: Aurora03 }
+          StartAfter: [Check01, Check02, Check03]
+        # 3. The three observers: three bars of different lengths in the Timeline.
+        Wait01:
+          ActionId: aws:ssm:start-automation-execution
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PostFailoverWaitRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "instance", "ResourceId": "quick-demo-db007-standby", "ParameterName": "${Before01Parameter}"}'
+            maxDuration: PT30M
+          StartAfter: [Failover01]
+        Wait02:
+          ActionId: aws:ssm:start-automation-execution
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PostFailoverWaitRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "cluster", "ResourceId": "quick-demo-db007-cluster", "ParameterName": "${Before02Parameter}"}'
+            maxDuration: PT30M
+          StartAfter: [Failover02]
+        Wait03:
+          ActionId: aws:ssm:start-automation-execution
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${PostFailoverWaitRunbook}'
+            documentParameters: !Sub '{"AutomationAssumeRole": "${RunbookRole.Arn}", "ResourceType": "cluster", "ResourceId": "quick-demo-db007-aurora", "ParameterName": "${Before03Parameter}"}'
+            maxDuration: PT30M
+          StartAfter: [Failover03]
       ExperimentOptions:
         AccountTargeting: single-account
         EmptyTargetResolutionMode: fail
@@ -322,12 +593,18 @@ Outputs:
   ExperimentRoleArn:
     Description: Role to pick in the FIS console (step Service access) when building a template by hand
     Value: !GetAtt ExperimentRole.Arn
-  RunbookName:
-    Description: The Automation runbook of plan B for version 02 (Systems Manager > Documents > Owned by me)
-    Value: !Ref FailoverRunbook
   RunbookRoleArn:
     Description: Value of the runbook parameter AutomationAssumeRole
     Value: !GetAtt RunbookRole.Arn
+  PreFailoverCheckRunbook:
+    Description: Runbook of the CheckXX actions (Systems Manager > Documents > Owned by me)
+    Value: !Ref PreFailoverCheckRunbook
+  PostFailoverWaitRunbook:
+    Description: Runbook of the WaitXX actions
+    Value: !Ref PostFailoverWaitRunbook
+  FailoverRunbook:
+    Description: Runbook of the failover of 02 through the RDS API (experiment 02-ssm)
+    Value: !Ref FailoverRunbook
   ExperimentLogGroup:
     Description: The experiment logs (CloudWatch > Log groups)
     Value: !Ref ExperimentLogGroup
